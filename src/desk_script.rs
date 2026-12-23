@@ -156,7 +156,7 @@ impl Scripted {
             "dups" => a.find_dups(),
             "dupsel" => {
                 if let Some(g) = a.an.dups.clone() {
-                    for g in g {
+                    for g in g.iter() {
                         for p in g.paths.iter().skip(1) {
                             a.an.sel.insert(p.clone());
                         }
@@ -276,7 +276,8 @@ impl eframe::App for Scripted {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let busy = self.shot_busy.load(std::sync::atomic::Ordering::SeqCst);
-        if !self.steps.is_empty() && !busy {
+        // Terminado el guion ya no se repinta: así se puede medir el consumo en reposo.
+        if self.pos < self.steps.len() && !busy {
             if let Some(t) = self.pause_until {
                 if std::time::Instant::now() < t {
                     ctx.request_repaint();

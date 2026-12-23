@@ -81,6 +81,12 @@ impl Level {
     }
 }
 
+/// Error de cancelación. No puede ser `Interrupted`: `io::copy` lo reintenta para siempre, y al
+/// cancelar una compresión el hilo se quedaba girando al 100 % de CPU sin terminar nunca.
+fn cancelled_io() -> io::Error {
+    io::Error::other("Cancelado")
+}
+
 /// Lector que cuenta bytes para la barra de progreso.
 struct Counting<'a, R> {
     inner: R,
@@ -90,7 +96,7 @@ struct Counting<'a, R> {
 impl<R: Read> Read for Counting<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.job.cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelado"));
+            return Err(cancelled_io());
         }
         let n = self.inner.read(buf)?;
         self.job.add_done(n as u64);
@@ -494,7 +500,7 @@ fn extract_rar(archive: &Path, dest: &Path, pw: Option<&str>, job: &Job) -> Resu
     Ok(())
 }
 
-fn decoder(kind: &str, r: impl Read + 'static) -> Result<Box<dyn Read>> {
+fn decoder<'a>(kind: &str, r: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {
     Ok(match kind {
         "tar" => Box::new(r),
         "tar.gz" | "gz" => Box::new(flate2::read::MultiGzDecoder::new(r)),
@@ -505,24 +511,11 @@ fn decoder(kind: &str, r: impl Read + 'static) -> Result<Box<dyn Read>> {
     })
 }
 
-/// Lector compartido que cuenta para el progreso (sin préstamos, para cajas 'static).
-struct SharedCount {
-    inner: BufReader<File>,
-    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
-}
-impl Read for SharedCount {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        Ok(n)
-    }
-}
-
 fn extract_tar(archive: &Path, dest: &Path, kind: &str, job: &Job) -> Result<()> {
     let f = File::open(archive)?;
     job.set_total(f.metadata()?.len());
-    let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let dec = decoder(kind, SharedCount { inner: BufReader::with_capacity(1 << 20, f), counter: counter.clone() })?;
+    // Cuenta lo leído del comprimido: el progreso avanza y se puede cancelar aun dentro de un archivo enorme.
+    let dec = decoder(kind, BufReader::with_capacity(1 << 20, Counting { inner: f, job }))?;
     let mut a = tar::Archive::new(dec);
     a.set_preserve_permissions(false);
     a.set_preserve_mtime(true);
@@ -537,7 +530,6 @@ fn extract_tar(archive: &Path, dest: &Path, kind: &str, job: &Job) -> Result<()>
             continue; // el almacenamiento compartido de Android no admite enlaces
         }
         e.unpack_in(dest).with_context(|| format!("Extraer {name}"))?;
-        job.set_done(counter.load(std::sync::atomic::Ordering::Relaxed));
     }
     Ok(())
 }
@@ -545,8 +537,7 @@ fn extract_tar(archive: &Path, dest: &Path, kind: &str, job: &Job) -> Result<()>
 fn extract_single(archive: &Path, dest: &Path, kind: &str, job: &Job) -> Result<()> {
     let f = File::open(archive)?;
     job.set_total(f.metadata()?.len());
-    let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut dec = decoder(kind, SharedCount { inner: BufReader::with_capacity(1 << 20, f), counter: counter.clone() })?;
+    let mut dec = decoder(kind, BufReader::with_capacity(1 << 20, Counting { inner: f, job }))?;
     let name = util::file_name(archive);
     let stem = name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| format!("{name}.out"));
     let out = util::unique_path(dest, &stem);
@@ -559,7 +550,6 @@ fn extract_single(archive: &Path, dest: &Path, kind: &str, job: &Job) -> Result<
             break;
         }
         w.write_all(&buf[..n])?;
-        job.set_done(counter.load(std::sync::atomic::Ordering::Relaxed));
     }
     w.flush()?;
     Ok(())
@@ -616,8 +606,7 @@ pub fn list(archive: &Path, password: Option<&str>) -> Result<Vec<ListItem>> {
             out.push(ListItem { name: stem, size: fs::metadata(archive)?.len(), is_dir: false });
         }
         _ => {
-            let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let dec = decoder(kind, SharedCount { inner: BufReader::new(File::open(archive)?), counter })?;
+            let dec = decoder(kind, BufReader::new(File::open(archive)?))?;
             let mut a = tar::Archive::new(dec);
             for e in a.entries()? {
                 let e = e?;

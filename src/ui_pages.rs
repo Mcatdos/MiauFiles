@@ -30,11 +30,10 @@ impl App {
         let ctx = ui.ctx().clone();
         let th = self.t();
         page_title(ui, &th, "Buscar");
-        let sel: Vec<PathBuf> = self.search.sel.iter().cloned().collect();
-        if !sel.is_empty() {
+        if !self.search.sel.is_empty() {
             egui::Panel::bottom("search_sel")
                 .frame(egui::Frame::new().fill(th.card()).inner_margin(egui::Margin::symmetric(4, 4)))
-                .show(ui, |ui| self.selection_bar(ui, &ctx, sel, false));
+                .show(ui, |ui| self.selection_bar(ui, &ctx, false));
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(th.bg()).inner_margin(egui::Margin::symmetric(12, 0)))
@@ -47,7 +46,7 @@ impl App {
                     ui.painter().rect_filled(rect, egui::CornerRadius::same(24), th.card());
                     ui.painter().text(rect.left_center() + vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, "🔍", egui::FontId::proportional(17.0), th.weak());
                     let col = if self.search.q.text.is_empty() { th.weak() } else { th.text() };
-                    ui.painter().text(rect.left_center() + vec2(46.0, 0.0), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(15.5), col);
+                    ui.painter().text(rect.left_center() + vec2(46.0, 0.0), egui::Align2::LEFT_CENTER, w::elide(ui, &shown, &egui::FontId::proportional(15.5), rect.width() - 64.0), egui::FontId::proportional(15.5), col);
                     if resp.clicked() {
                         let t = self.search.q.text.clone();
                         self.ask(PromptKind::SearchText, "Buscar archivos", &t, "hola · *.pdf · .mp4 · foto?2024*", false);
@@ -112,7 +111,11 @@ impl App {
                         (Some(_), true) => "El índice está desactualizado; se rehace al buscar".into(),
                         (None, _) => "La primera búsqueda recorre todo el almacenamiento (unos segundos)".into(),
                     };
-                    ui.label(RichText::new(label).size(12.0).color(th.weak()));
+                    // Con ancho fijo el texto baja de renglón en vez de quedar debajo del botón.
+                    let lw = ui.available_width() - 112.0;
+                    ui.allocate_ui_with_layout(vec2(lw, 20.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.label(RichText::new(label).size(12.0).color(th.weak()));
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(RichText::new("⟳ Reindexar").size(13.0)).frame(false)).clicked() {
                             self.index_dirty = true;
@@ -122,11 +125,11 @@ impl App {
                     });
                 });
                 ui.separator();
-                if self.search.rx.is_some() {
+                if self.search.rx.is_some() || self.search.direct_rx.is_some() {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Indexando…").color(th.weak()));
+                        w::spinner(ui);
+                        ui.label(RichText::new(if self.search.rx.is_some() { "Indexando…" } else { "Buscando…" }).color(th.weak()));
                     });
                     return;
                 }
@@ -188,21 +191,25 @@ impl App {
         let ctx = ui.ctx().clone();
         let th = self.t();
         page_title(ui, &th, "Espacio");
-        let sel: Vec<PathBuf> = self.an.sel.iter().cloned().collect();
-        if !sel.is_empty() {
+        if !self.an.sel.is_empty() {
             egui::Panel::bottom("an_sel")
                 .frame(egui::Frame::new().fill(th.card()).inner_margin(egui::Margin::symmetric(12, 8)))
                 .show(ui, |ui| {
-                    let bytes: u64 = sel.iter().filter_map(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum();
+                    // Con «Seleccionar copias» son miles de archivos: no se consulta el disco en cada cuadro.
+                    let sel = &self.an.sel;
+                    let bytes: u64 = w::memo(ui.ctx(), "an_sel", sel, || {
+                        sel.iter().filter_map(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+                    });
+                    let n = sel.len();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{} seleccionados · {}", sel.len(), util::human_size(bytes))).strong());
+                        ui.label(RichText::new(format!("{n} seleccionado{} · {}", if n == 1 { "" } else { "s" }, util::human_size(bytes))).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if w::icon_button(ui, "✖", &th).clicked() {
                                 self.an.sel.clear();
                             }
                             let red = th.danger();
                             if w::primary(ui, "🗑 Eliminar", false, &red).clicked() {
-                                self.dialog = Some(Dialog::ConfirmDelete(sel.clone()));
+                                self.dialog = Some(Dialog::ConfirmDelete(self.an.sel.iter().cloned().collect()));
                             }
                         });
                     });
@@ -235,7 +242,7 @@ impl App {
                     ui.add_space(8.0);
                     if running {
                         ui.vertical_centered(|ui| {
-                            ui.spinner();
+                            w::spinner(ui);
                             ui.label(RichText::new("Analizando… (mira el progreso abajo)").color(th.weak()));
                         });
                     } else {
@@ -321,12 +328,19 @@ impl App {
                 self.an.cwd = cwd.parent().map(|p| p.to_path_buf());
             }
             let label = shorten_root(&cwd.to_string_lossy(), &self.roots);
+            let label = w::elide(ui, &label, &egui::FontId::proportional(15.5), ui.available_width() - 90.0);
             ui.label(RichText::new(label).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(util::human_size(a.size_of(&cwd))).color(th.weak()));
             });
         });
-        let kids: Vec<_> = a.children(&cwd).into_iter().filter(|k| !self.an.deleted.contains(&k.0)).collect();
+        // `children` recorre todo el índice: se guarda en vez de repetirlo en cada cuadro.
+        let key = (cwd.clone(), a as *const _ as usize, self.an.deleted.len());
+        if self.an.kids.as_ref().is_none_or(|k| k.0 != key) {
+            let v = a.children(&cwd).into_iter().filter(|k| !self.an.deleted.contains(&k.0)).collect();
+            self.an.kids = Some((key, std::sync::Arc::new(v)));
+        }
+        let kids = self.an.kids.as_ref().map(|k| k.1.clone()).unwrap_or_default();
         let max = kids.first().map(|k| k.2).unwrap_or(1).max(1);
         let total = a.size_of(&cwd).max(1);
         let mut go: Option<PathBuf> = None;
@@ -390,6 +404,9 @@ impl App {
     fn check_row(&mut self, ui: &mut Ui, p: &PathBuf, sub: &str, th: &Theme) {
         let selected = self.an.sel.contains(p);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), egui::Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
         if selected {
             ui.painter().rect_filled(rect.shrink(1.0), egui::CornerRadius::same(10), th.soft_accent());
         }
@@ -451,7 +468,7 @@ impl App {
                 ui.add_space(6.0);
                 if running {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        w::spinner(ui);
                         ui.label("Buscando duplicados…");
                     });
                 } else if w::primary(ui, "Buscar duplicados", true, th).clicked() {
@@ -459,14 +476,16 @@ impl App {
                 }
             }
             Some(groups) => {
-                let groups: Vec<_> = groups
-                    .into_iter()
-                    .map(|mut g| {
-                        g.paths.retain(|p| !self.an.deleted.contains(p));
+                // Sólo se rehace la lista cuando se borró algo (antes se copiaba entera en cada cuadro).
+                let deleted = &self.an.deleted;
+                if self.an.dups_view.as_ref().is_none_or(|v| v.0 != deleted.len()) {
+                    let v = groups.iter().cloned().map(|mut g| {
+                        g.paths.retain(|p| !deleted.contains(p));
                         g
-                    })
-                    .filter(|g| g.paths.len() > 1)
-                    .collect();
+                    });
+                    self.an.dups_view = Some((deleted.len(), std::sync::Arc::new(v.filter(|g| g.paths.len() > 1).collect())));
+                }
+                let groups = self.an.dups_view.as_ref().map(|v| v.1.clone()).unwrap_or_default();
                 let wasted: u64 = groups.iter().map(|g| g.wasted()).sum();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("{} grupos · {} recuperables", groups.len(), util::human_size(wasted))).strong());
@@ -474,7 +493,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if w::secondary(ui, "Seleccionar copias (deja 1 de cada)", false, th).clicked() {
                         self.an.sel.clear();
-                        for g in &groups {
+                        for g in groups.iter() {
                             for p in g.paths.iter().skip(1) {
                                 self.an.sel.insert(p.clone());
                             }
@@ -541,7 +560,8 @@ impl App {
             let first = util::file_name(&self.tx.outbox[0]);
             let what = if n == 1 { first } else { format!("{first} y {} más", n - 1) };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{what}  ({size})")).size(14.5));
+                let l = w::elide(ui, &format!("{what}  ({size})"), &egui::FontId::proportional(14.5), ui.available_width() - 52.0);
+                ui.label(RichText::new(l).size(14.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if w::icon_button(ui, "✖", th).clicked() {
                         self.tx.outbox.clear();
@@ -577,7 +597,7 @@ impl App {
                     let peers = self.transfer.peers.lock().clone();
                     if peers.is_empty() {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            w::spinner(ui);
                             ui.label(RichText::new("Buscando…").color(th.weak()));
                         });
                     }
@@ -605,13 +625,16 @@ impl App {
                         return;
                     }
                     ui.label(RichText::new("Para teléfonos sin Wi‑Fi en común. Es lento (unos cientos de KB/s): úsalo para archivos pequeños. El otro teléfono debe tener MiauFiles con «Recibir por Bluetooth» activado y estar vinculado.").size(13.0).color(th.weak()));
-                    if !platform::bt_enabled() {
+                    // Preguntar al sistema en cada cuadro es caro: basta cada 2 segundos.
+                    let tick = (ui.input(|i| i.time) / 2.0) as u64;
+                    if !w::memo(ui.ctx(), "bt_on", tick, platform::bt_enabled) {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
                         if w::primary(ui, "Activar Bluetooth", true, th).clicked() {
                             platform::bt_prepare();
                         }
                         return;
                     }
-                    let paired = platform::bt_paired();
+                    let paired = w::memo(ui.ctx(), "bt_paired", tick, platform::bt_paired);
                     if paired.is_empty() {
                         ui.label(RichText::new("No hay dispositivos vinculados.").color(th.weak()));
                     }
@@ -696,9 +719,7 @@ impl App {
         w::card(ui, th, |ui| {
             ui.label(RichText::new("📥 Recibir").size(18.0).strong());
             let dir = self.transfer.recv_dir.lock().clone();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Se guarda en: {}", shorten_root(&dir.to_string_lossy(), &self.roots))).size(13.0).color(th.weak()));
-            });
+            ui.label(RichText::new(format!("Se guarda en: {}", shorten_root(&dir.to_string_lossy(), &self.roots))).size(13.0).color(th.weak()));
             if ui.add(egui::Button::new(RichText::new("Usar la carpeta de la pestaña actual").size(13.5)).frame(false)).clicked() {
                 *self.transfer.recv_dir.lock() = self.cwd();
                 self.save();
@@ -712,11 +733,14 @@ impl App {
                         self.toast(format!("{e:#}"));
                     }
                 } else {
-                    self.transfer.stop_receiving();
+                    // El Bluetooth entra por el mismo puerto local; internet no se toca.
+                    self.transfer.stop_bt();
+                    self.transfer.stop_lan();
                 }
             }
             if let Some(port) = self.transfer.lan_port() {
-                let ips: Vec<String> = crate::transfer::local_ipv4().into_iter().map(|(ip, _)| format!("{ip}:{port}")).collect();
+                let tick = (ui.input(|i| i.time) / 2.0) as u64;
+                let ips: Vec<String> = w::memo(ui.ctx(), "ips", (tick, port), || crate::transfer::local_ipv4().into_iter().map(|(ip, _)| format!("{ip}:{port}")).collect());
                 ui.label(RichText::new(format!("Visible como «{name}». Dirección: {}", if ips.is_empty() { "sin red".into() } else { ips.join(" · ") })).size(13.0).color(th.weak()));
             }
             if platform::bt_available() {
@@ -728,8 +752,7 @@ impl App {
                             self.toast(format!("{e:#}"));
                         }
                     } else {
-                        platform::bt_stop_server();
-                        self.transfer.stop_receiving();
+                        self.transfer.stop_bt();
                     }
                 }
             }
@@ -740,7 +763,7 @@ impl App {
                         self.toast(format!("{e:#}"));
                     }
                 } else {
-                    self.transfer.stop_receiving();
+                    self.transfer.stop_p2p();
                 }
             }
             if let Some(code) = self.transfer.p2p_code() {

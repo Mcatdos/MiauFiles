@@ -325,7 +325,7 @@ impl App {
         if self.recent.is_empty() {
             ui.horizontal(|ui| {
                 if self.search.rx.is_some() {
-                    ui.spinner();
+                    w::spinner(ui);
                 }
                 ui.label(RichText::new(if self.search.rx.is_some() { "Revisando tu almacenamiento…" } else { "Aquí aparecerán tus archivos más nuevos." }).size(13.0).color(th.weak()));
             });
@@ -336,7 +336,7 @@ impl App {
         for e in &list {
             let parent = e.path.parent().map(|p| crate::ui_pages::shorten_root(&p.to_string_lossy(), &self.roots)).unwrap_or_default();
             let sub = format!("{} · {} · {}", util::human_size(e.size), util::fmt_time_short(e.modified), parent);
-            let thumb = self.thumbs.get(ui.ctx(), &e.path, e.kind, &e.ext);
+            let thumb = self.thumbs.get(ui.ctx(), e);
             let r = w::file_row(ui, e, false, false, Some(&sub), thumb, th);
             if r.open || r.menu || r.toggle {
                 act = Some((e.path.clone(), r));
@@ -559,9 +559,8 @@ impl App {
                         self.apply_style(&ctx);
                         save = true;
                     }
-                    if save {
-                        self.save();
-                    }
+                    // Un deslizador cambia en cada cuadro: se escribe a disco al soltar el dedo.
+                    self.save_pending |= save;
                 });
             });
         let _ = Instant::now();

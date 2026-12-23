@@ -59,10 +59,13 @@ pub fn fmt_time_short(t: Option<SystemTime>) -> String {
         Some(t) => {
             let dt: chrono::DateTime<chrono::Local> = t.into();
             let now = chrono::Local::now();
+            use chrono::Datelike;
             if dt.date_naive() == now.date_naive() {
                 dt.format("Hoy %H:%M").to_string()
-            } else if dt.format("%Y").to_string() == now.format("%Y").to_string() {
-                dt.format("%d %b %H:%M").to_string()
+            } else if dt.year() == now.year() {
+                // «%b» de chrono sale en inglés (Dec, Jan…).
+                const MES: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+                format!("{:02} {} {}", dt.day(), MES[dt.month0() as usize], dt.format("%H:%M"))
             } else {
                 dt.format("%d/%m/%Y").to_string()
             }
@@ -74,9 +77,9 @@ pub fn fmt_time_short(t: Option<SystemTime>) -> String {
 /// Extensión en minúsculas; reconoce las dobles de tar (tar.gz, tar.xz…).
 pub fn ext_of(name: &str) -> String {
     let lower = name.to_lowercase();
-    for d in ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
-        if lower.ends_with(&format!(".{d}")) {
-            return d.to_string();
+    for d in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if lower.ends_with(d) {
+            return d[1..].to_string();
         }
     }
     match lower.rfind('.') {

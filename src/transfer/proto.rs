@@ -238,25 +238,31 @@ pub async fn receive_body<S: AsyncRead + AsyncWrite + Unpin>(
         job.set_detail(&it.path);
         let mut f = std::io::BufWriter::with_capacity(BUF, File::create(&out).with_context(|| format!("Crear {}", out.display()))?);
         let mut left = it.size;
-        while left > 0 {
-            if job.cancelled() {
-                drop(f);
-                let _ = fs::remove_file(&out);
-                anyhow::bail!(crate::jobs::Cancelled);
+        let saved: Result<()> = async {
+            while left > 0 {
+                job.check()?;
+                let want = (left as usize).min(BUF);
+                // Se puede cancelar aunque el emisor haya dejado de mandar.
+                let n = tokio::select! {
+                    r = s.read(&mut buf[..want]) => r?,
+                    _ = job.wait_cancelled() => bail!(crate::jobs::Cancelled),
+                };
+                if n == 0 {
+                    bail!("La conexión se cortó a la mitad de «{}»", it.path);
+                }
+                f.write_all(&buf[..n])?;
+                left -= n as u64;
+                job.add_done(n as u64);
             }
-            let want = (left as usize).min(BUF);
-            let n = s.read(&mut buf[..want]).await?;
-            if n == 0 {
-                drop(f);
-                let _ = fs::remove_file(&out);
-                bail!("La conexión se cortó a la mitad de «{}»", it.path);
-            }
-            f.write_all(&buf[..n])?;
-            left -= n as u64;
-            job.add_done(n as u64);
+            Ok(f.flush()?)
         }
-        f.flush()?;
+        .await;
         drop(f);
+        if saved.is_err() {
+            // Ni cancelado, ni cortado, ni sin espacio: no se deja un archivo a medias.
+            let _ = fs::remove_file(&out);
+        }
+        saved?;
         if it.mtime > 0 {
             if let Ok(file) = File::options().write(true).open(&out) {
                 let _ = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(it.mtime as u64));

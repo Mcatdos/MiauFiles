@@ -40,7 +40,7 @@ impl App {
                         w::grad_rect(ui.painter(), r.expand2(vec2(10.0, 4.0)), th.r(), th.soft_accent(), th.soft_accent2(), 0.0);
                         ui.horizontal(|ui| {
                             if busy {
-                                ui.spinner();
+                                w::spinner(ui);
                             } else {
                                 ui.label(RichText::new("🔍").size(16.0));
                             }
@@ -76,20 +76,18 @@ impl App {
                 }
             });
 
-        let sel: Vec<PathBuf> = self.tabs[self.cur].sel.iter().cloned().collect();
-        if !sel.is_empty() {
+        if !self.tabs[self.cur].sel.is_empty() {
             egui::Panel::bottom("selbar")
                 .frame(egui::Frame::new().fill(th.card()).inner_margin(egui::Margin::symmetric(4, 4)))
-                .show(ui, |ui| self.selection_bar(ui, &ctx, sel, true));
-        } else if let Some(c) = self.clip.clone() {
+                .show(ui, |ui| self.selection_bar(ui, &ctx, true));
+        } else if let Some((n, cut)) = self.clip.as_ref().map(|c| (c.paths.len(), c.cut)) {
             egui::Panel::bottom("clipbar")
                 .frame(egui::Frame::new().fill(th.card()).inner_margin(egui::Margin::symmetric(12, 8)))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let n = c.paths.len();
                         ui.label(RichText::new(format!(
                             "{} {n} elemento{}",
-                            if c.cut { "✂ Para mover:" } else { "📋 Para copiar:" },
+                            if cut { "✂ Para mover:" } else { "📋 Para copiar:" },
                             if n == 1 { "" } else { "s" }
                         )).size(14.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -196,7 +194,8 @@ impl App {
             if w::icon_button(ui, "💾", &th).on_hover_text("Unidades").clicked() {
                 self.dialog = Some(Dialog::Roots);
             }
-            let avail = ui.available_width() - 176.0;
+            // Cuatro botones de 42 px con sus separaciones (con menos, la ruta se encimaba con la lupa).
+            let avail = ui.available_width() - 204.0;
             // Ruta tipo migas: la raíz del almacenamiento se muestra con su nombre.
             let root = self.roots.iter().filter(|r| path.starts_with(&r.1)).max_by_key(|r| r.1.as_os_str().len()).cloned();
             let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
@@ -284,7 +283,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 let busy = t.find.as_ref().map(|f| f.rx.is_some()).unwrap_or(t.loading);
                 if busy {
-                    ui.spinner();
+                    w::spinner(ui);
                 } else if finding {
                     ui.label(RichText::new("🔍").size(40.0).color(th.weak()));
                     ui.label(RichText::new("No se encontró nada en esta carpeta").color(th.weak()));
@@ -313,7 +312,9 @@ impl App {
         let dirs = list.iter().filter(|e| e.is_dir).count();
         let bytes: u64 = list.iter().map(|e| e.size).sum();
         let more = t.find.as_ref().filter(|f| f.total > f.results.len()).map(|f| format!(" (de {})", f.total)).unwrap_or_default();
-        let footer = format!("{dirs} carpetas · {} archivos{more} · {}", list.len() - dirs, util::human_size(bytes));
+        let files = list.len() - dirs;
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let footer = format!("{dirs} carpeta{} · {files} archivo{}{more} · {}", s(dirs), s(files), util::human_size(bytes));
         let params = ListParams {
             list,
             sel: &t.sel,
@@ -364,9 +365,9 @@ impl App {
     }
 
     /// Barra de acciones para la selección (Archivos y Buscar).
-    pub fn selection_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, sel: Vec<PathBuf>, in_files: bool) {
+    pub fn selection_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, in_files: bool) {
         let th = self.th();
-        let n = sel.len();
+        let n = if in_files { self.tabs[self.cur].sel.len() } else { self.search.sel.len() };
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.label(RichText::new(format!("{n} seleccionado{}", if n == 1 { "" } else { "s" })).strong());
@@ -412,6 +413,13 @@ impl App {
                 }
             }
         });
+        if clicked.is_none() {
+            return;
+        }
+        let sel: Vec<PathBuf> = if in_files { &self.tabs[self.cur].sel } else { &self.search.sel }.iter().cloned().collect();
+        if sel.is_empty() {
+            return;
+        }
         let out_dir = if in_files {
             self.cwd()
         } else {
@@ -532,7 +540,9 @@ impl App {
             ui.painter().rect_filled(rect, CornerRadius::same(10), th.card());
         }
         ui.painter().text(egui::pos2(rect.min.x + 18.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(18.0), th.text());
-        ui.painter().text(egui::pos2(rect.min.x + 44.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(15.5), th.text());
+        let font = FontId::proportional(15.5);
+        let label = w::elide(ui, label, &font, rect.width() - 52.0);
+        ui.painter().text(egui::pos2(rect.min.x + 44.0, rect.center().y), Align2::LEFT_CENTER, label, font, th.text());
         resp.clicked()
     }
 
@@ -579,9 +589,11 @@ impl App {
             }
             Dialog::ItemMenu(path) => {
                 let name = util::file_name(&path);
-                let is_dir = path.is_dir();
-                let ext = util::ext_of(&name);
-                let is_arch = !is_dir && crate::archive::kind_of(&path).is_some();
+                // Se consulta el disco una sola vez por apertura, no en cada cuadro.
+                let (is_dir, is_arch) = w::memo(ctx, "item", (&path, self.dialog_at), || {
+                    let d = path.is_dir();
+                    (d, !d && crate::archive::kind_of(&path).is_some())
+                });
                 let mut chosen: Option<&str> = None;
                 keep = Self::sheet(ctx, &th, &name, |ui| {
                     let mut items: Vec<(&str, &str)> = Vec::new();
@@ -601,7 +613,6 @@ impl App {
                         items.push(("🔗", "Compartir"));
                     }
                     items.extend([("ℹ", "Propiedades"), ("📝", "Copiar ruta"), ("🗑", "Eliminar")]);
-                    let _ = &ext;
                     for (i, l) in items {
                         if Self::menu_item(ui, i, l, &th) {
                             chosen = Some(l);
@@ -650,9 +661,13 @@ impl App {
             }
             Dialog::MoreMenu(paths) => {
                 let mut chosen: Option<&str> = None;
-                let one_arch = paths.len() == 1 && !paths[0].is_dir() && crate::archive::kind_of(&paths[0]).is_some();
-                let all_files = paths.iter().all(|p| p.is_file());
-                keep = Self::sheet(ctx, &th, &format!("{} elementos", paths.len()), |ui| {
+                let (one_arch, all_files) = w::memo(ctx, "more", (paths.len(), &paths[0], self.dialog_at), || {
+                    (
+                        paths.len() == 1 && !paths[0].is_dir() && crate::archive::kind_of(&paths[0]).is_some(),
+                        paths.iter().all(|p| p.is_file()),
+                    )
+                });
+                keep = Self::sheet(ctx, &th, &format!("{} elemento{}", paths.len(), if paths.len() == 1 { "" } else { "s" }), |ui| {
                     let mut items = vec![];
                     if all_files {
                         items.push(("🔗", "Compartir"));
@@ -684,8 +699,14 @@ impl App {
                             next = self.dialog.take();
                         }
                         "Invertir selección" => {
-                            let t = &mut self.tabs[self.cur];
-                            t.sel = t.entries.iter().map(|e| e.path.clone()).filter(|p| !t.sel.contains(p)).collect();
+                            // Sobre lo que se ve: resultados de Buscar, de la carpeta, o el listado.
+                            let invert = |shown: &[fsops::Entry], sel: &std::collections::BTreeSet<PathBuf>| shown.iter().map(|e| &e.path).filter(|p| !sel.contains(*p)).cloned().collect();
+                            if self.page == Page::Search {
+                                self.search.sel = invert(&self.search.results, &self.search.sel);
+                            } else {
+                                let t = &mut self.tabs[self.cur];
+                                t.sel = invert(t.find.as_ref().map_or(&t.entries, |f| &f.results), &t.sel);
+                            }
                         }
                         _ => {}
                     }
@@ -695,6 +716,7 @@ impl App {
             }
             Dialog::View => {
                 let mut changed = false;
+                let mut resized = false;
                 let cur = self.s.view;
                 let mut size = self.s.icon_size;
                 keep = Self::sheet(ctx, &th, "Vista", |ui| {
@@ -729,12 +751,15 @@ impl App {
                     if self.s.view == ViewMode::Icons {
                         ui.add_space(6.0);
                         if w::slider_row(ui, "Tamaño de los iconos", &mut size, 72.0..=150.0, |v| format!("{:.0}", v), &th) {
-                            changed = true;
+                            resized = true;
                         }
                     }
                 });
-                if changed {
+                if resized {
                     self.s.icon_size = size;
+                    self.save_pending = true;
+                }
+                if changed {
                     for t in &mut self.tabs {
                         t.loaded_at = std::time::Instant::now();
                     }
@@ -778,6 +803,9 @@ impl App {
                     self.s.sort = s;
                     for t in &mut self.tabs {
                         fsops::sort_entries(&mut t.entries, s);
+                        if let Some(f) = &mut t.find {
+                            fsops::sort_entries(&mut f.results, s);
+                        }
                     }
                     self.save();
                 }
@@ -789,18 +817,27 @@ impl App {
                 let mut go: Option<PathBuf> = None;
                 let roots = self.roots.clone();
                 let bookmarks = self.s.bookmarks.clone();
-                keep = Self::sheet(ctx, &th, "Ir a", |ui| {
+                // Espacio libre y carpetas comunes: se consultan una vez por apertura.
+                let places: std::sync::Arc<Vec<(&'static str, String, PathBuf)>> = w::memo(ctx, "roots", (&roots, self.dialog_at), || {
+                    let mut v = Vec::new();
                     for (label, p) in &roots {
-                        let space = fsops::disk_space(p).map(|(t, f)| format!("  ·  {} libres de {}", util::human_size(f), util::human_size(t))).unwrap_or_default();
-                        if Self::menu_item(ui, "💾", &format!("{label}{space}"), &th) {
-                            go = Some(p.clone());
-                        }
+                        let space = fsops::disk_space(p).map(|(_, f)| format!("  ·  {} libres", util::human_size(f))).unwrap_or_default();
+                        let label = if label.starts_with("Almacenamiento interno") { "Interno" } else { label };
+                        v.push(("💾", format!("{label}{space}"), p.clone()));
                     }
                     let base = roots.first().map(|r| r.1.clone()).unwrap_or_default();
                     for (icon, name) in [("⬇", "Download"), ("📷", "DCIM"), ("🖼", "Pictures"), ("🎬", "Movies"), ("🎵", "Music"), ("📄", "Documents")] {
                         let p = base.join(name);
-                        if p.is_dir() && Self::menu_item(ui, icon, name, &th) {
-                            go = Some(p);
+                        if p.is_dir() {
+                            v.push((icon, name.to_string(), p));
+                        }
+                    }
+                    std::sync::Arc::new(v)
+                });
+                keep = Self::sheet(ctx, &th, "Ir a", |ui| {
+                    for (icon, label, p) in places.iter() {
+                        if Self::menu_item(ui, icon, label, &th) {
+                            go = Some(p.clone());
                         }
                     }
                     if !bookmarks.is_empty() {
@@ -849,7 +886,7 @@ impl App {
                         "Nuevo archivo" => self.ask(PromptKind::NewFile(cwd.clone()), "Nuevo archivo", "nuevo.txt", "Nombre", false),
                         "Seleccionar todo" => {
                             let t = &mut self.tabs[self.cur];
-                            t.sel = t.entries.iter().map(|e| e.path.clone()).collect();
+                            t.sel = t.find.as_ref().map_or(&t.entries, |f| &f.results).iter().map(|e| e.path.clone()).collect();
                         }
                         "Actualizar" => self.reload_tab(ctx),
                         "Ocultar archivos ocultos" | "Mostrar archivos ocultos" => {
@@ -1004,7 +1041,7 @@ impl App {
                         Some((b, f)) => row(ui, "Tamaño", &format!("{} ({} bytes) en {} archivo{}", util::human_size(b), b, f, if f == 1 { "" } else { "s" })),
                         None => {
                             ui.horizontal(|ui| {
-                                ui.spinner();
+                                w::spinner(ui);
                                 ui.label("Calculando tamaño…");
                             });
                         }
@@ -1019,12 +1056,18 @@ impl App {
                     next = Some(Dialog::Props { paths, size, rx });
                 }
             }
-            Dialog::ArchiveView { archive, items, password } => {
+            Dialog::ArchiveView { archive, items, rx, password } => {
                 let mut extract = false;
                 let mut ask_pw = false;
                 keep = Self::sheet(ctx, &th, &util::file_name(&archive), |ui| {
                     match &items {
-                        Ok(v) => {
+                        None => {
+                            ui.horizontal(|ui| {
+                                w::spinner(ui);
+                                ui.label("Leyendo el contenido…");
+                            });
+                        }
+                        Some(Ok(v)) => {
                             let total: u64 = v.iter().map(|i| i.size).sum();
                             ui.label(RichText::new(format!("{} elementos · {} sin comprimir", v.len(), util::human_size(total))).color(th.weak()));
                             ui.add_space(4.0);
@@ -1032,23 +1075,25 @@ impl App {
                                 extract = true;
                             }
                             ui.add_space(6.0);
-                            for it in v.iter().take(3000) {
-                                ui.horizontal(|ui| {
-                                    ui.label(if it.is_dir { "🗀" } else { "📄" });
-                                    let name = w::elide(ui, &it.name, &FontId::proportional(14.0), ui.available_width() - 80.0);
-                                    ui.label(RichText::new(name).size(14.0));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if !it.is_dir {
-                                            ui.label(RichText::new(util::human_size(it.size)).size(12.5).color(th.weak()));
-                                        }
-                                    });
-                                });
-                            }
-                            if v.len() > 3000 {
-                                ui.label(RichText::new(format!("… y {} más", v.len() - 3000)).color(th.weak()));
+                            // Se reserva el alto de toda la lista y sólo se dibuja lo que se ve.
+                            const H: f32 = 34.0;
+                            let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), H * v.len() as f32), Sense::hover());
+                            let clip = ui.clip_rect().intersect(all);
+                            let a = (((clip.min.y - all.min.y) / H).max(0.0) as usize).min(v.len());
+                            let b = (((clip.max.y - all.min.y) / H).ceil().max(0.0) as usize).clamp(a, v.len());
+                            let (nf, sf) = (FontId::proportional(14.0), FontId::proportional(12.5));
+                            for (i, it) in v[a..b].iter().enumerate() {
+                                let y = all.min.y + H * ((a + i) as f32 + 0.5);
+                                let p = ui.painter();
+                                p.text(egui::pos2(all.min.x + 9.0, y), Align2::CENTER_CENTER, if it.is_dir { "🗀" } else { "📄" }, FontId::proportional(15.0), th.text());
+                                let name = w::elide(ui, &it.name, &nf, all.width() - 106.0);
+                                p.text(egui::pos2(all.min.x + 26.0, y), Align2::LEFT_CENTER, name, nf.clone(), th.text());
+                                if !it.is_dir {
+                                    p.text(egui::pos2(all.max.x, y), Align2::RIGHT_CENTER, util::human_size(it.size), sf.clone(), th.weak());
+                                }
                             }
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             ui.label(RichText::new(e).color(Color32::from_rgb(0xE5, 0x73, 0x73)));
                             if e.contains("contraseña") && w::secondary(ui, "🔒 Escribir contraseña", true, &th).clicked() {
                                 ask_pw = true;
@@ -1067,7 +1112,7 @@ impl App {
                     next = Some(Dialog::Extract(crate::app::ExtractDlg { archive: archive.clone(), password: password.clone(), into_folder: true }));
                 }
                 if keep {
-                    next = Some(Dialog::ArchiveView { archive, items, password });
+                    next = Some(Dialog::ArchiveView { archive, items, rx, password });
                 }
             }
             Dialog::Incoming => {
@@ -1075,12 +1120,15 @@ impl App {
                 let cwd = self.cwd();
                 let mut action: Option<&str> = None;
                 let busy = platform::incoming_busy();
-                keep = Self::sheet(ctx, &th, "Archivos compartidos contigo", |ui| {
+                let (total, is_arch) = w::memo(ctx, "incoming", (&files, self.dialog_at), || {
                     let total: u64 = files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+                    (total, files.len() == 1 && crate::archive::kind_of(&files[0]).is_some())
+                });
+                keep = Self::sheet(ctx, &th, "Archivos compartidos contigo", |ui| {
                     ui.label(RichText::new(format!("{} archivo{} · {}", files.len(), if files.len() == 1 { "" } else { "s" }, util::human_size(total))).color(th.weak()));
                     if busy {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            w::spinner(ui);
                             ui.label("Recibiendo de la otra app…");
                         });
                     }
@@ -1099,7 +1147,7 @@ impl App {
                     if w::secondary(ui, "Elegir otra carpeta…", true, &th).clicked() {
                         action = Some("choose");
                     }
-                    if files.len() == 1 && crate::archive::kind_of(&files[0]).is_some() {
+                    if is_arch {
                         ui.add_space(4.0);
                         if w::secondary(ui, "📤 Extraer en la carpeta actual", true, &th).clicked() {
                             action = Some("extract");
@@ -1246,8 +1294,10 @@ pub(crate) fn render_entries(
     }
     let depth_of = |path: &Path| press.filter(|(pp, _)| *pp == path).map(|x| x.1).unwrap_or(0.0);
     let mut action = None;
+    // `show_rows` suma el espacio entre filas de *este* ui. Si no es cero aquí, calcula filas de 68 px
+    // cuando miden 60: la lista brincaba al desplazarse y quedaba un hueco abajo.
+    ui.spacing_mut().item_spacing.y = 0.0;
     sa.show_rows(ui, row_h, rows + if p.footer.is_some() { 1 } else { 0 }, |ui, range| {
-        ui.spacing_mut().item_spacing.y = 0.0;
         let first = range.start;
         for row in range {
             if row == rows {
@@ -1266,7 +1316,7 @@ pub(crate) fn render_entries(
                     let e = &p.list[row];
                     let pt = pop_t(ui, k);
                     let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(width, row_h));
-                    let thumb = thumbs.get(ui.ctx(), &e.path, e.kind, &e.ext);
+                    let thumb = thumbs.get(ui.ctx(), e);
                     let sel = p.sel.contains(&e.path);
                     let sub = (p.sub)(e);
                     let depth = depth_of(&e.path);
@@ -1300,7 +1350,7 @@ pub(crate) fn render_entries(
                         }
                         let cell = egui::Rect::from_min_size(rect.min + vec2(c as f32 * cw, 0.0), vec2(cw, row_h));
                         let e = &p.list[i];
-                        let thumb = thumbs.get(ui.ctx(), &e.path, e.kind, &e.ext);
+                        let thumb = thumbs.get(ui.ctx(), e);
                         let pt = pop_t(ui, k * cols / 2 + c);
                         let depth = depth_of(&e.path);
                         let tf = press_transform(cell, depth) * w::pop_transform(cell, pt, 0.45, 16.0);
@@ -1322,4 +1372,63 @@ pub(crate) fn render_entries(
         }
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Al desplazarse, la primera fila visible debe corresponder al desplazamiento real y las
+    /// filas deben cubrir toda la pantalla.
+    #[test]
+    fn scroll_matches_row_height() {
+        let ctx = egui::Context::default();
+        let now = std::time::SystemTime::now();
+        let list: Vec<fsops::Entry> = (0..200)
+            .map(|i| fsops::Entry {
+                name: format!("{i}"),
+                path: PathBuf::from(format!("/{i}")),
+                is_dir: false,
+                is_link: false,
+                size: 1,
+                modified: Some(now),
+                created: None,
+                ext: String::new(),
+                kind: Kind::Other,
+                hidden: false,
+                children: None,
+            })
+            .collect();
+        let s = crate::app::Settings { view: ViewMode::Compact, animations: false, ..Default::default() };
+        let (h, th) = (640.0, Theme::default());
+        let mut thumbs = crate::thumbs::Thumbs::default();
+        let sel = Default::default();
+        let seen = std::cell::RefCell::new(Vec::<usize>::new());
+        for frame in 0..90 {
+            seen.borrow_mut().clear();
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(100.0, 100.0))];
+            if frame == 3 {
+                events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -2222.0), modifiers: Default::default(), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, h))),
+                time: Some(frame as f64 / 60.0),
+                events,
+                ..Default::default()
+            };
+            let sub = |e: &fsops::Entry| {
+                seen.borrow_mut().push(e.name.parse().unwrap());
+                None
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0); // como en la app
+                let p = ListParams { list: &list, sel: &sel, salt: egui::Id::new("t"), since: std::time::Instant::now(), scroll_top: false, footer: None, sub: &sub, press: None };
+                render_entries(ui, &mut thumbs, &s, &th, p);
+            });
+            out.textures_delta.clear();
+        }
+        let seen = seen.into_inner();
+        assert_eq!(seen[0], (2222.0 / w::COMPACT_H) as usize, "primera fila visible");
+        assert!((seen.len() - 1) as f32 * w::COMPACT_H >= h, "queda un hueco abajo: {} filas", seen.len());
+    }
 }

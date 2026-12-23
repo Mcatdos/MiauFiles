@@ -288,7 +288,7 @@ impl Receptor {
             }
             if self.bt_rx.is_some() {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    w::spinner(ui);
                     ui.label(RichText::new("Registrando en BlueZ…").size(13.0).color(th.weak()));
                 });
             } else if let Some(e) = &self.bt_err {

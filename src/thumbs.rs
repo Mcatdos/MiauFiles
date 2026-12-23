@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -13,6 +13,11 @@ use crate::util::Kind;
 
 pub const SIZE: i32 = 192;
 const MAX_TEXTURES: usize = 360;
+/// Máximo de rutas recordadas (incluye las que no tienen miniatura).
+const MAX_ENTRIES: usize = 4000;
+
+/// Versión del archivo: si cambia, la miniatura guardada ya no sirve.
+type Stamp = (Option<SystemTime>, u64);
 
 /// Lo que necesita una fila para dibujar la miniatura.
 #[derive(Clone, Copy)]
@@ -31,13 +36,13 @@ enum State {
 }
 
 struct Shared {
-    queue: Mutex<VecDeque<(PathBuf, i32)>>,
+    queue: Mutex<VecDeque<(PathBuf, Stamp, i32)>>,
     cv: Condvar,
-    done: Mutex<Vec<(PathBuf, Option<(usize, usize, Vec<u8>)>)>>,
+    done: Mutex<Vec<(PathBuf, Stamp, Option<(usize, usize, Vec<u8>)>)>>,
 }
 
 pub struct Thumbs {
-    map: HashMap<PathBuf, State>,
+    map: HashMap<PathBuf, (Stamp, State)>,
     frame: u64,
     shared: Arc<Shared>,
     started: bool,
@@ -86,9 +91,9 @@ impl Thumbs {
                         }
                         q.pop_back() // lo último que se pidió es lo que está en pantalla
                     };
-                    let Some((path, kind)) = job else { continue };
+                    let Some((path, stamp, kind)) = job else { continue };
                     let r = std::panic::catch_unwind(|| crate::platform::thumbnail(&path, kind, SIZE)).ok().flatten();
-                    sh.done.lock().push((path, r));
+                    sh.done.lock().push((path, stamp, r));
                     ctx.request_repaint();
                 })
                 .ok();
@@ -99,7 +104,11 @@ impl Thumbs {
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
         let done = std::mem::take(&mut *self.shared.done.lock());
-        for (path, r) in done {
+        for (path, stamp, r) in done {
+            // El archivo cambió mientras se generaba: ya hay otro pedido en camino.
+            if self.map.get(&path).is_some_and(|(s, _)| *s != stamp) {
+                continue;
+            }
             let st = match r {
                 Some((w, h, px)) => {
                     let img = egui::ColorImage::from_rgba_premultiplied([w, h], &px);
@@ -108,16 +117,16 @@ impl Thumbs {
                 }
                 None => State::Failed,
             };
-            self.map.insert(path, st);
+            self.map.insert(path, (stamp, st));
         }
         // Límite de memoria: se olvidan las que llevan más tiempo sin verse
         // (nunca las que están en pantalla, para que no parpadeen).
-        let ready = self.map.values().filter(|s| matches!(s, State::Ready(..))).count();
+        let ready = self.map.values().filter(|(_, s)| matches!(s, State::Ready(..))).count();
         if ready > MAX_TEXTURES {
             let mut olds: Vec<(u64, PathBuf)> = self
                 .map
                 .iter()
-                .filter_map(|(p, s)| match s {
+                .filter_map(|(p, (_, s))| match s {
                     State::Ready(_, _, used) if *used + 3 < self.frame => Some((*used, p.clone())),
                     _ => None,
                 })
@@ -127,12 +136,16 @@ impl Thumbs {
                 self.map.remove(&p);
             }
         }
+        // Las que fallaron no ocupan textura, pero sus rutas se acumulaban sin límite.
+        if self.map.len() > MAX_ENTRIES {
+            self.map.retain(|_, (_, s)| !matches!(s, State::Failed));
+        }
         // Si la cola creció mucho (desplazamiento rápido) se descartan los pedidos más viejos;
         // si vuelven a verse se piden otra vez.
         let mut q = self.shared.queue.lock();
         while q.len() > 48 {
-            if let Some((p, _)) = q.pop_front() {
-                if matches!(self.map.get(&p), Some(State::Pending)) {
+            if let Some((p, stamp, _)) = q.pop_front() {
+                if matches!(self.map.get(&p), Some((s, State::Pending)) if *s == stamp) {
                     self.map.remove(&p);
                 }
             }
@@ -140,12 +153,19 @@ impl Thumbs {
     }
 
     /// Miniatura lista para `path`, o la pide si todavía no existe.
-    pub fn get(&mut self, ctx: &egui::Context, path: &Path, kind: Kind, ext: &str) -> Option<ThumbView> {
+    pub fn get(&mut self, ctx: &egui::Context, e: &crate::fsops::Entry) -> Option<ThumbView> {
         if !self.enabled {
             return None;
         }
-        let tk = thumb_kind(kind, ext)?;
-        match self.map.get_mut(path) {
+        let (path, kind) = (e.path.as_path(), e.kind);
+        let tk = thumb_kind(kind, &e.ext)?;
+        // En segundos: el índice (Recientes y Buscar) no guarda fracciones.
+        let secs = e.modified.map(|t| {
+            let s = t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s)
+        });
+        let stamp: Stamp = (secs, e.size);
+        match self.map.get_mut(path).filter(|(s, _)| *s == stamp).map(|x| &mut x.1) {
             Some(State::Ready(t, since, used)) => {
                 *used = self.frame;
                 Some(ThumbView { tex: t.id(), size: t.size_vec2(), since: *since, kind })
@@ -153,8 +173,8 @@ impl Thumbs {
             Some(_) => None,
             None => {
                 self.start(ctx);
-                self.map.insert(path.to_path_buf(), State::Pending);
-                self.shared.queue.lock().push_back((path.to_path_buf(), tk));
+                self.map.insert(path.to_path_buf(), (stamp, State::Pending));
+                self.shared.queue.lock().push_back((path.to_path_buf(), stamp, tk));
                 self.shared.cv.notify_one();
                 None
             }

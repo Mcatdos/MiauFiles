@@ -151,13 +151,16 @@ pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
 
 /// Tamaño total (bytes, archivos) de un conjunto de rutas.
 pub fn measure(paths: &[PathBuf], job: Option<&Job>) -> Result<(u64, u64)> {
+    measure_while(paths, || job.map_or(Ok(()), |j| j.check()))
+}
+
+/// Igual, pero se detiene en cuanto `check` devuelve error.
+pub fn measure_while(paths: &[PathBuf], check: impl Fn() -> Result<()>) -> Result<(u64, u64)> {
     let mut bytes = 0u64;
     let mut files = 0u64;
     for p in paths {
         for e in walkdir::WalkDir::new(p).follow_links(false).into_iter().flatten() {
-            if let Some(j) = job {
-                j.check()?;
-            }
+            check()?;
             if e.file_type().is_file() {
                 bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
                 files += 1;
@@ -171,18 +174,23 @@ fn copy_file_progress(src: &Path, dst: &Path, job: &Job) -> Result<()> {
     let mut r = fs::File::open(src).with_context(|| format!("Leer {}", src.display()))?;
     let mut w = fs::File::create(dst).with_context(|| format!("Crear {}", dst.display()))?;
     let mut buf = vec![0u8; 1 << 20];
-    loop {
-        job.check().inspect_err(|_| {
-            drop(fs::remove_file(dst));
-        })?;
-        let n = r.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let copied = (|| -> Result<()> {
+        loop {
+            job.check()?;
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            w.write_all(&buf[..n])?;
+            job.add_done(n as u64);
         }
-        w.write_all(&buf[..n])?;
-        job.add_done(n as u64);
-    }
+    })();
     drop(w);
+    if copied.is_err() {
+        // Cancelado o sin espacio: no se deja un archivo a medias.
+        let _ = fs::remove_file(dst);
+    }
+    copied?;
     if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
         if let Ok(f) = fs::File::options().write(true).open(dst) {
             let _ = f.set_modified(m);

@@ -1,6 +1,6 @@
 [package]
 name = "miaufiles"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "MiauFiles: explorador de archivos para Android en Rust"
 

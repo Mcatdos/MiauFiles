@@ -38,6 +38,12 @@ impl Job {
         }
         Ok(())
     }
+    /// Termina cuando el usuario cancela la tarea.
+    pub async fn wait_cancelled(&self) {
+        while !self.cancelled() {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    }
     pub fn add_total(&self, n: u64) {
         self.total.fetch_add(n, Ordering::Relaxed);
     }
@@ -96,7 +102,7 @@ impl std::error::Error for Cancelled {}
 pub struct Jobs {
     inner: Arc<Mutex<Vec<Arc<Job>>>>,
     next: Arc<AtomicU64>,
-    /// Sube cada vez que termina una tarea (para refrescar carpetas).
+    /// Sube cada vez que termina una tarea que cambió archivos (para refrescar carpetas).
     pub generation: Arc<AtomicU64>,
     ctx: Arc<Mutex<Option<egui::Context>>>,
 }
@@ -112,11 +118,10 @@ impl Jobs {
         }
     }
 
-    /// Tarea manejada desde fuera (p. ej. una recepción asíncrona). Termínala con `finish`.
-    pub fn start(&self, title: impl Into<String>) -> Arc<Job> {
+    fn new_job(&self, title: String) -> Arc<Job> {
         let job = Arc::new(Job {
             id: self.next.fetch_add(1, Ordering::Relaxed),
-            title: title.into(),
+            title,
             total: AtomicU64::new(0),
             done: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
@@ -127,6 +132,7 @@ impl Jobs {
             speed: Mutex::new((Instant::now(), 0, 0.0)),
         });
         self.inner.lock().push(job.clone());
+        // Repinta mientras corre para mostrar progreso.
         let me = self.clone();
         let j = job.clone();
         std::thread::spawn(move || {
@@ -138,62 +144,44 @@ impl Jobs {
         job
     }
 
+    fn end(&self, j: &Job, st: JobState) {
+        // Sólo se avisa si la tarea tocó archivos: indexar, buscar o enviar no cambian nada, y
+        // antes cada una recargaba todas las pestañas y dejaba el índice como desactualizado.
+        *j.state.lock() = st;
+        if !j.touched.lock().is_empty() {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        self.repaint();
+    }
+
+    /// Tarea manejada desde fuera (p. ej. una recepción asíncrona). Termínala con `finish`.
+    pub fn start(&self, title: impl Into<String>) -> Arc<Job> {
+        self.new_job(title.into())
+    }
+
     pub fn finish(&self, j: &Job, r: anyhow::Result<String>) {
         let st = match r {
             Ok(msg) => JobState::Done(msg),
             Err(e) if e.downcast_ref::<Cancelled>().is_some() || j.cancelled() => JobState::Cancelled,
             Err(e) => JobState::Failed(format!("{e:#}")),
         };
-        *j.state.lock() = st;
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        self.repaint();
+        self.end(j, st);
     }
 
     pub fn spawn<F>(&self, title: impl Into<String>, f: F) -> Arc<Job>
     where
         F: FnOnce(&Job) -> anyhow::Result<String> + Send + 'static,
     {
-        let job = Arc::new(Job {
-            id: self.next.fetch_add(1, Ordering::Relaxed),
-            title: title.into(),
-            total: AtomicU64::new(0),
-            done: AtomicU64::new(0),
-            cancel: AtomicBool::new(false),
-            state: Mutex::new(JobState::Running),
-            detail: Mutex::new(String::new()),
-            started: Instant::now(),
-            touched: Mutex::new(Vec::new()),
-            speed: Mutex::new((Instant::now(), 0, 0.0)),
-        });
-        self.inner.lock().push(job.clone());
+        let job = self.new_job(title.into());
         let j = job.clone();
         let me = self.clone();
         std::thread::Builder::new()
             .name("miau-job".into())
             .spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&j)));
-                let st = match r {
-                    Ok(Ok(msg)) => JobState::Done(msg),
-                    Ok(Err(e)) if e.downcast_ref::<Cancelled>().is_some() || j.cancelled() => {
-                        JobState::Cancelled
-                    }
-                    Ok(Err(e)) => JobState::Failed(format!("{e:#}")),
-                    Err(_) => JobState::Failed("Error interno".into()),
-                };
-                *j.state.lock() = st;
-                me.generation.fetch_add(1, Ordering::Relaxed);
-                me.repaint();
+                me.finish(&j, r.unwrap_or_else(|_| Err(anyhow::anyhow!("Error interno"))));
             })
             .expect("hilo");
-        // Repinta mientras corre para mostrar progreso.
-        let me = self.clone();
-        let j = job.clone();
-        std::thread::spawn(move || {
-            while j.is_running() {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                me.repaint();
-            }
-        });
         job
     }
 

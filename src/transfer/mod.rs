@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
@@ -46,6 +46,8 @@ struct LanServer {
 struct P2pServer {
     endpoint: iroh::Endpoint,
     task: JoinHandle<()>,
+    /// Espera a estar en línea; si no se cancela, retiene la conexión después de apagar.
+    waiter: JoinHandle<()>,
 }
 
 pub struct Transfer {
@@ -69,6 +71,14 @@ struct Beacon {
     app: String,
     name: String,
     port: u16,
+}
+
+/// Corre `f` hasta que termine o se cancele la tarea (aunque el otro equipo no conteste).
+async fn or_cancel<T>(j: &Job, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        r = f => r,
+        _ = j.wait_cancelled() => Err(crate::jobs::Cancelled.into()),
+    }
 }
 
 fn tune(s: &TcpStream) {
@@ -131,6 +141,14 @@ pub fn decode_code(code: &str) -> Result<iroh::EndpointId> {
     iroh::EndpointId::from_bytes(&arr).map_err(|_| anyhow!("Código inválido"))
 }
 
+fn push_log(log: &Mutex<Vec<String>>, s: String) {
+    let mut l = log.lock();
+    l.push(s);
+    if l.len() > 30 {
+        l.remove(0);
+    }
+}
+
 impl Transfer {
     pub fn new(jobs: Jobs, data_dir: PathBuf, recv_dir: PathBuf) -> Transfer {
         let _ = proto::MY_NAME.set(platform::device_name());
@@ -158,11 +176,7 @@ impl Transfer {
     }
 
     fn note(&self, s: impl Into<String>) {
-        let mut l = self.log.lock();
-        l.push(s.into());
-        if l.len() > 30 {
-            l.remove(0);
-        }
+        push_log(&self.log, s.into());
         self.jobs.repaint();
     }
 
@@ -194,13 +208,19 @@ impl Transfer {
         let log = self.log.clone();
         let accept = self.rt.spawn(async move {
             loop {
-                let Ok((mut s, addr)) = listener.accept().await else { continue };
+                let Ok((mut s, addr)) = listener.accept().await else {
+                    // Un error que se repite (p. ej. sin descriptores) giraría sin descanso.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                };
                 tune(&s);
                 let jobs = jobs.clone();
                 let dest = dir.lock().clone();
                 let log = log.clone();
                 tokio::spawn(async move {
-                    match proto::read_first(&mut s).await {
+                    // Con límite: una conexión que no manda nada se quedaba abierta para siempre.
+                    let first = tokio::time::timeout(Duration::from_secs(60), proto::read_first(&mut s)).await;
+                    match first.unwrap_or_else(|_| Err(anyhow!("no envió nada"))) {
                         Ok(proto::First::Ping) => {
                             let _ = proto::answer_ping(&mut s).await;
                         }
@@ -210,7 +230,7 @@ impl Transfer {
                             let r = proto::receive_body(&mut s, &h, &dest, &job).await;
                             jobs.finish(&job, r);
                         }
-                        Err(e) => log.lock().push(format!("Conexión ignorada de {addr}: {e}")),
+                        Err(e) => push_log(&log, format!("Conexión ignorada de {addr}: {e}")),
                     }
                 });
             }
@@ -240,11 +260,17 @@ impl Transfer {
 
     pub fn stop_receiving(&self) {
         self.stop_lan();
-        if *self.bt_listening.lock() {
-            platform::bt_stop_server();
-            *self.bt_listening.lock() = false;
-        }
+        self.stop_bt();
         self.stop_p2p();
+    }
+
+    /// Deja de recibir por Bluetooth.
+    pub fn stop_bt(&self) {
+        let mut on = self.bt_listening.lock();
+        if *on {
+            platform::bt_stop_server();
+            *on = false;
+        }
     }
 
     /// Deja de recibir por red local (y de anunciarse).
@@ -261,6 +287,7 @@ impl Transfer {
     pub fn stop_p2p(&self) {
         if let Some(p) = self.p2p.lock().take() {
             p.task.abort();
+            p.waiter.abort();
             let ep = p.endpoint;
             self.rt.spawn(async move { ep.close().await });
         }
@@ -324,17 +351,13 @@ impl Transfer {
         let dir = self.recv_dir.clone();
         let online = self.p2p_online.clone();
         let e2 = ep.clone();
+        let (e3, jobs3) = (ep.clone(), self.jobs.clone());
+        let waiter = self.rt.spawn(async move {
+            e3.online().await;
+            *online.lock() = true;
+            jobs3.repaint();
+        });
         let task = self.rt.spawn(async move {
-            {
-                let e3 = e2.clone();
-                let online = online.clone();
-                let jobs = jobs.clone();
-                tokio::spawn(async move {
-                    e3.online().await;
-                    *online.lock() = true;
-                    jobs.repaint();
-                });
-            }
             while let Some(incoming) = e2.accept().await {
                 let jobs = jobs.clone();
                 let dest = dir.lock().clone();
@@ -353,7 +376,7 @@ impl Transfer {
                 });
             }
         });
-        *self.p2p.lock() = Some(P2pServer { endpoint: ep, task });
+        *self.p2p.lock() = Some(P2pServer { endpoint: ep, task, waiter });
         platform::transfer_lock("p2p", true);
         self.note("Recibiendo por internet");
         Ok(code)
@@ -447,7 +470,7 @@ impl Transfer {
         let key = format!("send{}", job.id);
         platform::transfer_lock(&key, true);
         self.rt.spawn(async move {
-            let r = async {
+            let r = or_cancel(&j, async {
                 j.set_detail("Conectando…");
                 let plan = tokio::task::spawn_blocking(move || proto::plan(&paths)).await?;
                 let mut s = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
@@ -456,7 +479,7 @@ impl Transfer {
                     .map_err(|e| anyhow!("No se pudo conectar a {addr} ({e}). Revisa el cortafuegos de la PC (47800/tcp)."))?;
                 tune(&s);
                 proto::send(&mut s, &me, &plan, &j).await
-            }
+            })
             .await;
             jobs.finish(&j, r);
             platform::transfer_lock(&key, false);
@@ -472,7 +495,7 @@ impl Transfer {
         let key = format!("send{}", job.id);
         platform::transfer_lock(&key, true);
         self.rt.spawn(async move {
-            let r = async {
+            let r = or_cancel(&j, async {
                 j.set_detail("Conectando por Bluetooth…");
                 let port = tokio::task::spawn_blocking(move || platform::bt_connect(&mac)).await??;
                 let plan = tokio::task::spawn_blocking(move || proto::plan(&paths)).await?;
@@ -484,7 +507,7 @@ impl Transfer {
                     }
                 }
                 r
-            }
+            })
             .await;
             jobs.finish(&j, r);
             platform::transfer_lock(&key, false);
@@ -511,6 +534,7 @@ impl Transfer {
                     .await
                     .map_err(|e| anyhow!("No se pudo iniciar P2P: {e}"))?;
                 // La dirección del otro se publica por DNS (pkarr); reintenta mientras aparece.
+                let r = or_cancel(&j, async {
                 let deadline = std::time::Instant::now() + Duration::from_secs(45);
                 let conn = loop {
                     j.check()?;
@@ -531,7 +555,11 @@ impl Transfer {
                 let r = proto::send_named(&mut s, &me, &plan, &j).await;
                 let _ = s.writer_mut().finish();
                 conn.close(0u32.into(), b"ok");
-                ep.close().await;
+                r
+                })
+                .await;
+                // Siempre se cierra: si fallaba o se cancelaba, la conexión quedaba viva.
+                let _ = tokio::time::timeout(Duration::from_secs(5), ep.close()).await;
                 r.map(|(msg, name)| {
                     remember_peer(&peers, &data_dir, &code_str, name);
                     msg

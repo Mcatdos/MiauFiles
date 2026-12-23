@@ -144,7 +144,7 @@ mod imp {
                 return Ok(None);
             }
             let arr = jni::objects::JByteArray::from(o);
-            let v = env.convert_byte_array(&arr)?;
+            let mut v = env.convert_byte_array(&arr)?;
             if v.len() < 8 {
                 return Ok(None);
             }
@@ -153,7 +153,9 @@ mod imp {
             if w == 0 || h == 0 || v.len() < 8 + w * h * 4 {
                 return Ok(None);
             }
-            Ok(Some((w, h, v[8..8 + w * h * 4].to_vec())))
+            v.truncate(8 + w * h * 4);
+            v.drain(..8);
+            Ok(Some((w, h, v)))
         })
         .flatten()
     }

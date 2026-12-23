@@ -81,6 +81,7 @@ public class MiauActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         setupEdgeToEdge();
+        new Thread(this::cleanIncoming, "miau-clean").start();
         handleIntent(getIntent());
     }
 
@@ -299,11 +300,17 @@ public class MiauActivity extends NativeActivity {
                 }
             }
             if (b == null) return null;
-            if (b.getConfig() != android.graphics.Bitmap.Config.ARGB_8888) b = b.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+            if (b.getConfig() != android.graphics.Bitmap.Config.ARGB_8888) {
+                android.graphics.Bitmap c = b.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                b.recycle();
+                b = c;
+            }
             int m = Math.max(b.getWidth(), b.getHeight());
             if (m > size * 1.4f) {
                 float k = (float) size / m;
-                b = android.graphics.Bitmap.createScaledBitmap(b, Math.max(1, Math.round(b.getWidth() * k)), Math.max(1, Math.round(b.getHeight() * k)), true);
+                android.graphics.Bitmap c = android.graphics.Bitmap.createScaledBitmap(b, Math.max(1, Math.round(b.getWidth() * k)), Math.max(1, Math.round(b.getHeight() * k)), true);
+                if (c != b) b.recycle();
+                b = c;
             }
             int w = b.getWidth(), h = b.getHeight();
             java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(8 + w * h * 4);
@@ -313,6 +320,9 @@ public class MiauActivity extends NativeActivity {
             return buf.array();
         } catch (Throwable t) {
             return null;
+        } finally {
+            // Los píxeles viven en memoria nativa: sin esto se acumulan hasta que pase el recolector.
+            if (b != null) b.recycle();
         }
     }
 
@@ -573,6 +583,19 @@ public class MiauActivity extends NativeActivity {
         }, "miau-import").start();
     }
 
+    /** Borra copias de «Compartir con MiauFiles» que nadie guardó (de hace más de un día). */
+    private void cleanIncoming() {
+        File[] dirs = new File(getCacheDir(), "incoming").listFiles();
+        if (dirs == null) return;
+        long limit = System.currentTimeMillis() - 24 * 60 * 60 * 1000L;
+        for (File d : dirs) {
+            if (d.lastModified() > limit) continue;
+            File[] fs = d.listFiles();
+            if (fs != null) for (File f : fs) f.delete();
+            d.delete();
+        }
+    }
+
     private String displayName(Uri u) {
         String name = null;
         if ("content".equals(u.getScheme())) {
@@ -774,12 +797,19 @@ public class MiauActivity extends NativeActivity {
         final BluetoothServerSocket srv = btServer;
         new Thread(() -> {
             while (true) {
+                BluetoothSocket s;
                 try {
-                    BluetoothSocket s = srv.accept();
-                    Socket local = new Socket("127.0.0.1", localPort);
-                    bridge(s, local);
+                    s = srv.accept();
                 } catch (IOException e) {
-                    break;
+                    break; // se cerró el servidor
+                }
+                try {
+                    bridge(s, new Socket("127.0.0.1", localPort));
+                } catch (IOException e) {
+                    try {
+                        s.close();
+                    } catch (IOException ignored) {
+                    }
                 }
             }
         }, "miau-bt-server").start();
@@ -821,6 +851,7 @@ public class MiauActivity extends NativeActivity {
                 BluetoothDevice d = a.getRemoteDevice(mac);
                 bs = d.createRfcommSocketToServiceRecord(BT_UUID);
                 bs.connect();
+                ss.setSoTimeout(60000); // si la app canceló, no esperar para siempre
                 Socket local = ss.accept();
                 ss.close();
                 bridge(bs, local);

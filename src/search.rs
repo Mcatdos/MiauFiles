@@ -46,6 +46,14 @@ pub struct Index {
     pub recs: Vec<Rec>,
     pub built: Instant,
     pub took: Duration,
+    summary: std::sync::OnceLock<Summary>,
+}
+
+/// Conteos por tipo y archivos más nuevos (pantalla de Inicio).
+#[derive(Default)]
+pub struct Summary {
+    pub kinds: std::collections::HashMap<Kind, (u64, u64)>,
+    pub recent: Vec<Entry>,
 }
 
 impl Index {
@@ -84,7 +92,32 @@ impl Index {
             }
         }
         recs.shrink_to_fit();
-        Ok(Index { roots: roots.to_vec(), recs, built: Instant::now(), took: t0.elapsed() })
+        Ok(Index { roots: roots.to_vec(), recs, built: Instant::now(), took: t0.elapsed(), summary: Default::default() })
+    }
+
+    /// Se calcula una vez; conviene pedirlo antes en el hilo que indexa para no trabar la interfaz.
+    pub fn summary(&self) -> &Summary {
+        self.summary.get_or_init(|| {
+            let mut s = Summary::default();
+            let mut recent: Vec<&Rec> = Vec::new();
+            for r in &self.recs {
+                if r.is_dir || r.path.contains("/.") || r.path.contains("/Android/") {
+                    continue;
+                }
+                let e = s.kinds.entry(Kind::of_ext(&util::ext_of(r.name()))).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += r.size;
+                recent.push(r);
+            }
+            let n = recent.len().min(30);
+            if n > 0 {
+                recent.select_nth_unstable_by(n - 1, |a, b| b.mtime.cmp(&a.mtime));
+                recent.truncate(n);
+                recent.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+            }
+            s.recent = recent.into_iter().map(|r| r.to_entry()).collect();
+            s
+        })
     }
 
     pub fn covers(&self, p: &Path) -> bool {

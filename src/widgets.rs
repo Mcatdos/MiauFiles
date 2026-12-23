@@ -263,9 +263,11 @@ pub fn long_press(ui: &Ui, resp: &Response) -> (bool, bool) {
 /// Igual, con un id fijo (las filas usan la ruta del archivo: así no se pierde el estado si la
 /// lista cambia de lugar, por ejemplo al aparecer la barra de selección).
 pub fn long_press_id(ui: &Ui, resp: &Response, id: egui::Id) -> (bool, bool) {
-    let now = ui.input(|i| i.time);
+    let (now, pressed_at) = ui.input(|i| (i.time, i.pointer.press_start_time()));
     // (inicio, ya disparó, cancelada por arrastre)
     let st: Option<(f64, bool, bool)> = ui.ctx().data(|d| d.get_temp(id));
+    // Si la fila salió de la pantalla a media pulsación quedó un estado viejo: no cuenta para ésta.
+    let st = st.filter(|s| !resp.is_pointer_button_down_on() || pressed_at.is_none_or(|p| s.0 >= p));
     if resp.is_pointer_button_down_on() {
         let (start, mut fired, mut cancelled) = st.unwrap_or((now, false, false));
         if ui.input(|i| i.pointer.is_decidedly_dragging()) {
@@ -510,7 +512,69 @@ pub fn grid_cell(ui: &mut Ui, e: &Entry, selected: bool, sel_mode: bool, size: R
     row_click(ui, &resp, &e.path, sel_mode, None)
 }
 
+thread_local! {
+    /// Textos ya recortados: probar anchos cuesta varios acomodos de texto por fila y por cuadro.
+    static ELIDED: std::cell::RefCell<std::collections::HashMap<u64, String>> = Default::default();
+}
+
 pub fn elide(ui: &Ui, s: &str, font: &FontId, max_w: f32) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (s, font, max_w.to_bits(), ui.ctx().pixels_per_point().to_bits()).hash(&mut h);
+    let key = h.finish();
+    if let Some(t) = ELIDED.with(|c| c.borrow().get(&key).cloned()) {
+        return t;
+    }
+    let t = elide_now(ui, s, font, max_w);
+    ELIDED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 1500 {
+            c.clear();
+        }
+        c.insert(key, t.clone());
+    });
+    t
+}
+
+/// Guarda el resultado de algo costoso (disco, Bluetooth…) mientras `key` no cambie, para no
+/// repetirlo en cada cuadro.
+pub fn memo<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, slot: &str, key: impl std::hash::Hash, f: impl FnOnce() -> T) -> T {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    let key = h.finish();
+    let id = egui::Id::new(("memo", slot));
+    if let Some((k, v)) = ctx.data(|d| d.get_temp::<(u64, T)>(id)) {
+        if k == key {
+            return v;
+        }
+    }
+    let v = f();
+    ctx.data_mut(|d| d.insert_temp(id, (key, v.clone())));
+    v
+}
+
+/// Indicador de espera. El de egui repinta toda la app a la velocidad máxima de la pantalla;
+/// éste va a unos 20 cuadros por segundo.
+pub fn spinner(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let time = ui.input(|i| i.time);
+    let start = time * std::f64::consts::TAU;
+    let sweep = 240f64.to_radians() * time.sin();
+    let pts: Vec<Pos2> = (0..=24)
+        .map(|i| {
+            let a = start + sweep * i as f64 / 24.0;
+            rect.center() + vec2(a.cos() as f32, a.sin() as f32) * 11.0
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(3.0, ui.visuals().strong_text_color())));
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+}
+
+fn elide_now(ui: &Ui, s: &str, font: &FontId, max_w: f32) -> String {
     let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x);
     if width(s) <= max_w {
         return s.to_string();
@@ -535,6 +599,7 @@ pub fn elide(ui: &Ui, s: &str, font: &FontId, max_w: f32) -> String {
 /// Botón tipo píldora; activo = relleno con el degradado.
 pub fn pill(ui: &mut Ui, text: &str, active: bool, th: &Theme) -> Response {
     let font = FontId::proportional(14.5);
+    let text = &elide(ui, text, &font, ui.ctx().content_rect().width() - 90.0);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE));
     let size = vec2(galley.size().x + 26.0, 36.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -555,6 +620,7 @@ pub fn pill(ui: &mut Ui, text: &str, active: bool, th: &Theme) -> Response {
 /// Botón principal con degradado, a todo lo ancho si `full`.
 pub fn primary(ui: &mut Ui, text: &str, full: bool, th: &Theme) -> Response {
     let font = FontId::proportional(16.0);
+    let text = &elide(ui, text, &font, ui.available_width() - 24.0);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE));
     let w = if full { ui.available_width() } else { galley.size().x + 36.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 46.0), Sense::click());
@@ -574,6 +640,7 @@ pub fn primary(ui: &mut Ui, text: &str, full: bool, th: &Theme) -> Response {
 /// Botón secundario con borde.
 pub fn secondary(ui: &mut Ui, text: &str, full: bool, th: &Theme) -> Response {
     let font = FontId::proportional(15.0);
+    let text = &elide(ui, text, &font, ui.available_width() - 24.0);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE));
     let w = if full { ui.available_width() } else { galley.size().x + 30.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());

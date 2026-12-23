@@ -221,3 +221,72 @@ fn code_roundtrip() {
     assert_eq!(back, k.public());
     assert!(miaufiles::transfer::decode_code("abc").is_err());
 }
+
+/// Cancelar a media compresión o extracción debe terminar la tarea (antes, `io::copy` reintentaba
+/// para siempre y el hilo se quedaba al 100 % de CPU).
+#[test]
+fn cancel_stops_archives() {
+    let root = tmp("cancel");
+    let big = root.join("grande.bin");
+    let mut x = 1u64;
+    let data: Vec<u8> = (0..40_000_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+    fs::write(&big, data).unwrap();
+    let wait_cancel = |j: Arc<miaufiles::jobs::Job>, what: &str| {
+        let t0 = std::time::Instant::now();
+        while j.is_running() && j.done.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        while j.is_running() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{what}: no se detuvo");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*j.state.lock(), JobState::Cancelled, "{what}");
+    };
+    let jobs = Jobs::default();
+    for fmt in [Format::Zip, Format::SevenZ, Format::TarXz] {
+        let (b, d) = (big.clone(), root.join(format!("c.{}", fmt.ext())));
+        let d2 = d.clone();
+        wait_cancel(jobs.spawn("t", move |j| archive::compress(&[b], &d2, fmt, Level::Normal, None, j)), fmt.ext());
+        assert!(!d.exists());
+    }
+    let (b, d) = (big.clone(), root.join("ok.tar.gz"));
+    let d2 = d.clone();
+    run(move |j| archive::compress(&[b], &d2, Format::TarGz, Level::Fast, None, j));
+    let o = root.join("x");
+    wait_cancel(jobs.spawn("t", move |j| archive::extract(&d, &o, None, j)), "extraer tar.gz");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Sólo las tareas que cambian archivos obligan a recargar carpetas y rehacer el índice.
+#[test]
+fn only_file_changes_bump_generation() {
+    let root = tmp("gen");
+    fs::write(root.join("a.txt"), "a").unwrap();
+    let jobs = Jobs::default();
+    let gen = || jobs.generation.load(std::sync::atomic::Ordering::Relaxed);
+    let done = |j: Arc<miaufiles::jobs::Job>| while j.is_running() { std::thread::sleep(Duration::from_millis(5)) };
+    let r = root.clone();
+    done(jobs.spawn("idx", move |j| Index::build(&[r], j).map(|_| String::new())));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(gen(), 0);
+    let v = vec![root.join("a.txt")];
+    done(jobs.spawn("del", move |j| fsops::delete(&v, j)));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(gen(), 1);
+}
+
+/// Un envío a un equipo que acepta la conexión pero no contesta se puede cancelar.
+#[test]
+fn cancel_send_without_answer() {
+    let root = tmp("mudo");
+    fs::write(root.join("a.txt"), "a").unwrap();
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let t = miaufiles::transfer::Transfer::new(Jobs::default(), root.join("data"), root.join("r"));
+    let j = t.send_lan(srv.local_addr().unwrap(), "mudo", vec![root.join("a.txt")]);
+    let _s = srv.accept().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(*j.state.lock(), JobState::Cancelled);
+}

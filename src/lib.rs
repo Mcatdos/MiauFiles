@@ -23,14 +23,49 @@ pub mod widgets;
 
 use std::sync::Arc;
 
+/// Archivo del sistema mapeado en memoria (sólo lectura, dura lo que dure la app).
+struct Mapped {
+    ptr: *const u8,
+    len: usize,
+}
+// Es memoria de sólo lectura: se puede compartir entre hilos.
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+    }
+}
+
+/// Carga una fuente del sistema sin copiarla a la RAM: la de chino/japonés/coreano pesa unos 30 MB
+/// y sólo se usan unos cuantos trazos. El sistema trae (y suelta) las páginas que hagan falta.
+fn system_font(path: &str, index: u32) -> Option<egui::FontData> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len() as usize;
+    if len == 0 {
+        return None;
+    }
+    let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    Some(egui::FontData::from_blob(Arc::new(Mapped { ptr: ptr as *const u8, len }), index))
+}
+
 /// Fuentes: las de egui (incluyen iconos/emoji) + Roboto del sistema y una de respaldo
 /// para nombres en coreano/japonés/chino si el teléfono la tiene.
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut defs = egui::FontDefinitions::default();
     let candidates_main = ["/system/fonts/Roboto-Regular.ttf"];
     for path in candidates_main {
-        if let Ok(b) = std::fs::read(path) {
-            defs.font_data.insert("system".into(), Arc::new(egui::FontData::from_owned(b)));
+        if let Some(fd) = system_font(path, 0) {
+            defs.font_data.insert("system".into(), Arc::new(fd));
             if let Some(f) = defs.families.get_mut(&egui::FontFamily::Proportional) {
                 f.insert(0, "system".into());
             }
@@ -45,9 +80,7 @@ pub fn setup_fonts(ctx: &egui::Context) {
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1),
     ];
     for (path, index) in cjk {
-        if let Ok(b) = std::fs::read(path) {
-            let mut fd = egui::FontData::from_owned(b);
-            fd.index = index;
+        if let Some(fd) = system_font(path, index) {
             defs.font_data.insert("cjk".into(), Arc::new(fd));
             for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 if let Some(f) = defs.families.get_mut(&fam) {

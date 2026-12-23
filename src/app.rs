@@ -243,7 +243,12 @@ impl Tab {
                             self.pending_pop = false;
                             self.loaded_at = Instant::now();
                         }
+                        // Conserva los conteos que ya había: si no, parpadean en cada recarga.
+                        let old: HashMap<PathBuf, u32> = self.entries.drain(..).filter_map(|e| e.children.map(|n| (e.path, n))).collect();
                         self.entries = v;
+                        for e in &mut self.entries {
+                            e.children = old.get(&e.path).copied();
+                        }
                         let exists: BTreeSet<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
                         self.sel.retain(|s| exists.contains(s));
                         // Cuenta los elementos de cada carpeta en segundo plano.
@@ -341,6 +346,31 @@ pub struct ExtractDlg {
     pub into_folder: bool,
 }
 
+pub type ArchiveList = Result<Vec<archive::ListItem>, String>;
+
+/// Medición de tamaño en segundo plano. Al soltarla (se cerró el diálogo) el hilo se detiene.
+pub struct SizeTask {
+    rx: Receiver<(u64, u64)>,
+    _alive: Arc<()>,
+}
+
+impl SizeTask {
+    fn start(paths: Vec<PathBuf>, ctx: &egui::Context) -> SizeTask {
+        let (tx, rx) = channel();
+        let alive = Arc::new(());
+        let watch = Arc::downgrade(&alive);
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let check = || if watch.strong_count() == 0 { Err(anyhow::anyhow!("cancelado")) } else { Ok(()) };
+            if let Ok(r) = fsops::measure_while(&paths, check) {
+                let _ = tx.send(r);
+                c.request_repaint();
+            }
+        });
+        SizeTask { rx, _alive: alive }
+    }
+}
+
 pub enum Dialog {
     ConfirmDelete(Vec<PathBuf>),
     ItemMenu(PathBuf),
@@ -351,8 +381,9 @@ pub enum Dialog {
     FolderMenu,
     Compress(CompressDlg),
     Extract(ExtractDlg),
-    Props { paths: Vec<PathBuf>, size: Option<(u64, u64)>, rx: Option<Receiver<(u64, u64)>> },
-    ArchiveView { archive: PathBuf, items: Result<Vec<archive::ListItem>, String>, password: String },
+    Props { paths: Vec<PathBuf>, size: Option<(u64, u64)>, rx: Option<SizeTask> },
+    /// `items` es None mientras se lee el archivo en segundo plano.
+    ArchiveView { archive: PathBuf, items: Option<ArchiveList>, rx: Option<Receiver<ArchiveList>>, password: String },
     Incoming,
 }
 
@@ -364,13 +395,20 @@ pub enum AnTab {
     Types,
 }
 
+/// (ruta, es carpeta, bytes, archivos)
+pub type Kids = Arc<Vec<(PathBuf, bool, u64, u64)>>;
+
 pub struct AnalyzeUi {
     pub tab: AnTab,
     pub analysis: Option<Arc<Analysis>>,
     pub rx: Option<Receiver<(Arc<Index>, Analysis)>>,
     pub cwd: Option<PathBuf>,
+    /// Contenido ya ordenado de `cwd`; la clave es (carpeta, análisis, borrados).
+    pub kids: Option<((PathBuf, usize, usize), Kids)>,
     pub sel: BTreeSet<PathBuf>,
-    pub dups: Option<Vec<DupGroup>>,
+    pub dups: Option<Arc<Vec<DupGroup>>>,
+    /// `dups` sin lo ya borrado (clave: cuántos borrados había).
+    pub dups_view: Option<(usize, Arc<Vec<DupGroup>>)>,
     pub dup_rx: Option<Receiver<Vec<DupGroup>>>,
     pub dup_min: u64,
     pub deleted: std::collections::HashSet<PathBuf>,
@@ -384,6 +422,8 @@ pub struct SearchUi {
     pub ran: bool,
     pub sel: BTreeSet<PathBuf>,
     pub rx: Option<Receiver<Arc<Index>>>,
+    /// Búsqueda directa en una carpeta fuera del índice (/system…).
+    pub direct_rx: Option<Receiver<(Vec<Entry>, usize)>>,
     pub run_after_index: bool,
     pub took_ms: f32,
     /// Cuándo llegaron los resultados (animación de entrada).
@@ -400,7 +440,7 @@ pub enum Method {
 pub struct TransferUi {
     pub outbox: Vec<PathBuf>,
     pub outbox_size: Option<(u64, u64)>,
-    pub size_rx: Option<Receiver<(u64, u64)>>,
+    pub size_rx: Option<SizeTask>,
     pub method: Method,
     pub last_code: String,
 }
@@ -414,6 +454,10 @@ pub struct App {
     pub clip: Option<Clip>,
     pub jobs: Jobs,
     seen_gen: u64,
+    /// Rutas que se están borrando o moviendo: al terminar se quitan de los resultados.
+    gone: std::collections::HashSet<PathBuf>,
+    /// Hay ajustes por guardar (se escriben al soltar el dedo).
+    pub save_pending: bool,
     pub transfer: Transfer,
     pub index: Option<Arc<Index>>,
     pub index_dirty: bool,
@@ -486,6 +530,8 @@ impl App {
             clip: None,
             jobs,
             seen_gen: 0,
+            gone: Default::default(),
+            save_pending: false,
             transfer,
             index: None,
             index_dirty: false,
@@ -497,6 +543,7 @@ impl App {
                 ran: false,
                 sel: BTreeSet::new(),
                 rx: None,
+                direct_rx: None,
                 run_after_index: false,
                 took_ms: 0.0,
                 at: Instant::now(),
@@ -506,8 +553,10 @@ impl App {
                 analysis: None,
                 rx: None,
                 cwd: None,
+                kids: None,
                 sel: BTreeSet::new(),
                 dups: None,
+                dups_view: None,
                 dup_rx: None,
                 dup_min: 1 << 20,
                 deleted: Default::default(),
@@ -546,6 +595,7 @@ impl App {
     }
 
     pub fn save(&mut self) {
+        self.save_pending = false;
         self.s.tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
         self.s.cur_tab = self.cur;
         self.s.recv_dir = Some(self.transfer.recv_dir.lock().clone());
@@ -684,6 +734,9 @@ impl App {
 
     pub fn paste_into(&mut self, dir: PathBuf) {
         let Some(c) = self.clip.clone() else { return };
+        if c.cut {
+            self.gone.extend(c.paths.iter().cloned());
+        }
         let title = format!("{} {} elemento{}", if c.cut { "Moviendo" } else { "Copiando" }, c.paths.len(), if c.paths.len() == 1 { "" } else { "s" });
         self.jobs.spawn(title, move |j| fsops::paste(&c.paths, &dir, c.cut, j));
         // Se pega una sola vez (copiar y cortar): para otra copia hay que volver a copiar.
@@ -694,6 +747,7 @@ impl App {
         let n = paths.len();
         for p in &paths {
             self.an.deleted.insert(p.clone());
+            self.gone.insert(p.clone());
         }
         self.jobs.spawn(format!("Eliminando {n} elemento{}", if n == 1 { "" } else { "s" }), move |j| fsops::delete(&paths, j));
         for t in &mut self.tabs {
@@ -752,28 +806,12 @@ impl App {
     }
 
     pub fn props(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        let (tx, rx) = channel();
-        let p2 = paths.clone();
-        let c = ctx.clone();
-        std::thread::spawn(move || {
-            if let Ok(r) = fsops::measure(&p2, None) {
-                let _ = tx.send(r);
-            }
-            c.request_repaint();
-        });
+        let rx = SizeTask::start(paths.clone(), ctx);
         self.dialog = Some(Dialog::Props { paths, size: None, rx: Some(rx) });
     }
 
     pub fn send_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
-        let (tx, rx) = channel();
-        let p2 = paths.clone();
-        let c = ctx.clone();
-        std::thread::spawn(move || {
-            if let Ok(r) = fsops::measure(&p2, None) {
-                let _ = tx.send(r);
-            }
-            c.request_repaint();
-        });
+        let rx = SizeTask::start(paths.clone(), ctx);
         self.tx.outbox = paths;
         self.tx.outbox_size = None;
         self.tx.size_rx = Some(rx);
@@ -785,8 +823,15 @@ impl App {
     }
 
     pub fn view_archive(&mut self, archive: PathBuf, password: String) {
-        let items = archive::list(&archive, Some(&password)).map_err(|e| format!("{e:#}"));
-        self.dialog = Some(Dialog::ArchiveView { archive, items, password });
+        // En segundo plano: un TAR comprimido se lee entero y congelaba la app.
+        let (tx, rx) = channel();
+        let (a, pw) = (archive.clone(), password.clone());
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(|| archive::list(&a, Some(&pw)).map_err(|e| format!("{e:#}")));
+            let _ = tx.send(r.unwrap_or_else(|_| Err("No se pudo leer el archivo".into())));
+            platform::wake();
+        });
+        self.dialog = Some(Dialog::ArchiveView { archive, items: None, rx: Some(rx), password });
     }
 
     // ------------------------------------------------------------------ índice
@@ -815,6 +860,7 @@ impl App {
         self.jobs.spawn("Indexando almacenamiento", move |j| {
             let idx = Index::build(&roots, j)?;
             let n = idx.recs.len();
+            idx.summary();
             let _ = tx.send(Arc::new(idx));
             Ok(format!("{n} elementos indexados"))
         });
@@ -838,19 +884,19 @@ impl App {
             return;
         }
         let t0 = Instant::now();
+        self.search.direct_rx = None;
         if let Some(w) = &q.within {
             if !idx.covers(w) {
                 // Carpeta fuera del índice (p. ej. /system): búsqueda directa.
                 let roots = vec![w.clone()];
-                let job = self.jobs.start("Buscando");
-                if let Ok(tmp) = Index::build(&roots, &job) {
-                    let (r, n) = search::run(&Arc::new(tmp), &q);
-                    self.search.results = r;
-                    self.search.total = n;
-                }
-                self.jobs.finish(&job, Ok("Búsqueda lista".into()));
-                self.jobs.dismiss(job.id);
-                self.search.ran = true;
+                let (tx, rx) = channel();
+                self.jobs.spawn("Buscando", move |j| {
+                    let (r, n) = search::run(&Arc::new(Index::build(&roots, j)?), &q);
+                    let _ = tx.send((r, n));
+                    Ok(format!("{n} resultado{}", if n == 1 { "" } else { "s" }))
+                });
+                self.search.direct_rx = Some(rx);
+                self.search.sel.clear();
                 return;
             }
         }
@@ -897,6 +943,7 @@ impl App {
                     Arc::new(Index::build(&roots, j)?)
                 }
             };
+            idx.summary();
             j.set_done(0);
             j.set_detail("Sumando tamaños…");
             let a = Analysis::compute(idx.clone(), j)?;
@@ -945,18 +992,25 @@ impl App {
                     }
                 }
                 PromptKind::Rename(p) => match fsops::rename(&p, &text) {
-                    Ok(_) => {
+                    Ok(new) => {
+                        self.renamed(&p, &new);
                         self.reload_all(ctx);
-                        self.index_dirty = true;
+                        self.index_dirty = self.index.is_some();
                     }
                     Err(e) => self.toast(format!("{e:#}")),
                 },
                 PromptKind::NewFolder(d) => match fsops::mkdir(&d, &text) {
-                    Ok(_) => self.reload_all(ctx),
+                    Ok(_) => {
+                        self.reload_all(ctx);
+                        self.index_dirty = self.index.is_some();
+                    }
                     Err(e) => self.toast(format!("{e:#}")),
                 },
                 PromptKind::NewFile(d) => match fsops::touch_file(&d, &text) {
-                    Ok(_) => self.reload_all(ctx),
+                    Ok(_) => {
+                        self.reload_all(ctx);
+                        self.index_dirty = self.index.is_some();
+                    }
                     Err(e) => self.toast(format!("{e:#}")),
                 },
                 PromptKind::CompressName => {
@@ -1030,26 +1084,42 @@ impl App {
             return;
         }
         self.stats_ptr = ptr;
-        let mut m: HashMap<crate::util::Kind, (u64, u64)> = HashMap::new();
-        let mut recent: Vec<&crate::search::Rec> = Vec::new();
-        for r in &idx.recs {
-            if r.is_dir || r.path.contains("/.") || r.path.contains("/Android/") {
-                continue;
+        let sum = idx.summary();
+        self.recent = sum.recent.clone();
+        self.kind_stats = sum.kinds.clone();
+    }
+
+    /// Actualiza un elemento renombrado en los resultados que están en pantalla.
+    fn renamed(&mut self, old: &Path, new: &Path) {
+        let Some(e) = Entry::from_path(new) else { return };
+        let lists = self.tabs.iter_mut().filter_map(|t| t.find.as_mut()).map(|f| &mut f.results);
+        for l in lists.chain([&mut self.search.results, &mut self.recent]) {
+            for x in l.iter_mut().filter(|x| x.path == old) {
+                *x = e.clone();
             }
-            let k = crate::util::Kind::of_ext(&util::ext_of(r.name()));
-            let e = m.entry(k).or_insert((0, 0));
-            e.0 += 1;
-            e.1 += r.size;
-            recent.push(r);
         }
-        let n = recent.len().min(30);
-        if n > 0 {
-            recent.select_nth_unstable_by(n - 1, |a, b| b.mtime.cmp(&a.mtime));
-            recent.truncate(n);
-            recent.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+    }
+
+    /// Quita de resultados y recientes lo que ya se borró o se movió.
+    fn drop_gone(&mut self) {
+        let gone = &self.gone;
+        let keep = |e: &Entry| !e.path.ancestors().any(|a| gone.contains(a)) || e.path.symlink_metadata().is_ok();
+        for f in self.tabs.iter_mut().filter_map(|t| t.find.as_mut()) {
+            let n = f.results.len();
+            f.results.retain(keep);
+            f.total -= n - f.results.len();
         }
-        self.recent = recent.into_iter().map(|r| r.to_entry()).collect();
-        self.kind_stats = m;
+        let n = self.search.results.len();
+        self.search.results.retain(keep);
+        self.search.total -= n - self.search.results.len();
+        self.recent.retain(keep);
+        if !self.jobs.any_running() {
+            self.gone.clear();
+            // Si se canceló o falló, lo que sigue ahí vuelve a aparecer en el analizador.
+            self.an.deleted.retain(|p| p.symlink_metadata().is_err());
+            self.an.kids = None;
+            self.an.dups_view = None;
+        }
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -1094,6 +1164,7 @@ impl App {
         let g = self.jobs.generation.load(std::sync::atomic::Ordering::Relaxed);
         if g != self.seen_gen {
             self.seen_gen = g;
+            self.drop_gone();
             self.reload_all(ctx);
             self.index_dirty = self.index.is_some();
         }
@@ -1110,6 +1181,19 @@ impl App {
                 self.search.rx = None;
             }
         }
+        if let Some(rx) = &self.search.direct_rx {
+            match rx.try_recv() {
+                Ok((r, n)) => {
+                    self.search.direct_rx = None;
+                    self.search.results = r;
+                    self.search.total = n;
+                    self.search.ran = true;
+                    self.search.at = Instant::now();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.search.direct_rx = None,
+                Err(_) => {}
+            }
+        }
         if let Some(rx) = &self.an.rx {
             if let Ok((idx, a)) = rx.try_recv() {
                 self.an.rx = None;
@@ -1119,6 +1203,7 @@ impl App {
                     self.an.cwd = a.index.roots.first().cloned();
                 }
                 self.an.analysis = Some(Arc::new(a));
+                self.an.kids = None;
             } else if !self.jobs.list().iter().any(|j| j.title == "Analizando espacio" && j.is_running()) {
                 self.an.rx = None;
             }
@@ -1126,22 +1211,32 @@ impl App {
         if let Some(rx) = &self.an.dup_rx {
             if let Ok(g) = rx.try_recv() {
                 self.an.dup_rx = None;
-                self.an.dups = Some(g);
+                self.an.dups = Some(Arc::new(g));
+                self.an.dups_view = None;
             } else if !self.jobs.list().iter().any(|j| j.title == "Buscando duplicados" && j.is_running()) {
                 self.an.dup_rx = None;
             }
         }
-        if let Some(rx) = &self.tx.size_rx {
-            if let Ok(r) = rx.try_recv() {
+        if let Some(t) = &self.tx.size_rx {
+            if let Ok(r) = t.rx.try_recv() {
                 self.tx.size_rx = None;
                 self.tx.outbox_size = Some(r);
             }
         }
-        if let Some(Dialog::Props { size, rx, .. }) = &mut self.dialog {
-            if let Some(r) = rx.as_ref().and_then(|r| r.try_recv().ok()) {
-                *size = Some(r);
-                *rx = None;
+        match &mut self.dialog {
+            Some(Dialog::Props { size, rx, .. }) => {
+                if let Some(r) = rx.as_ref().and_then(|t| t.rx.try_recv().ok()) {
+                    *size = Some(r);
+                    *rx = None;
+                }
             }
+            Some(Dialog::ArchiveView { items, rx, .. }) => {
+                if let Some(r) = rx.as_ref().and_then(|r| r.try_recv().ok()) {
+                    *items = Some(r);
+                    *rx = None;
+                }
+            }
+            _ => {}
         }
         let inc = platform::take_incoming();
         if !inc.is_empty() {
@@ -1296,6 +1391,7 @@ impl App {
                 });
                 if Instant::now() >= at {
                     self.jobs.dismiss(j.id);
+                    self.dismiss_at.remove(&j.id);
                     continue;
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -1314,7 +1410,8 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(icon).color(col).size(15.0));
-                            let txt = format!("{}: {msg}", j.title);
+                            // El resultado ya dice qué se hizo; con el título delante se recortaba lo importante.
+                            let txt = if matches!(st, JobState::Done(_)) { msg.clone() } else { format!("{}: {msg}", j.title) };
                             let txt = w::elide(ui, &txt, &egui::FontId::proportional(13.5), ui.available_width() - 48.0);
                             ui.label(RichText::new(txt).size(13.5));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1378,7 +1475,7 @@ impl App {
                                         ui.painter().rect_filled(rect, CornerRadius::same(2), th.line());
                                         let seg = egui::Rect::from_min_size(egui::pos2(rect.min.x + rect.width() * (x * 1.3 - 0.3).max(0.0), rect.min.y), vec2(rect.width() * 0.3, 5.0)).intersect(rect);
                                         ui.painter().rect_filled(seg, CornerRadius::same(2), th.accent);
-                                        ui.ctx().request_repaint();
+                                        ui.ctx().request_repaint_after(Duration::from_millis(33));
                                     }
                                 }
                             }
@@ -1500,6 +1597,13 @@ impl eframe::App for App {
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(th.bg()).inner_margin(egui::Margin::symmetric(8, 4)))
                 .show(ui, |ui| self.jobs_panel(ui));
+        }
+        // Fuera de «Enviar» no se buscan equipos (dejaba el Wi‑Fi escuchando todo el tiempo).
+        if self.page != Page::Transfer && self.transfer.discovering() {
+            self.transfer.stop_discovery();
+        }
+        if self.save_pending && !ctx.input(|i| i.pointer.any_down()) {
+            self.save();
         }
         // Transición suave al cambiar de página.
         if self.page != self.last_page {
