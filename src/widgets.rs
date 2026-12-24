@@ -751,10 +751,10 @@ pub fn grad_card_click<R>(ui: &mut Ui, th: &Theme, c1: Color32, c2: Color32, cli
     let f = 1.0 / ui.ctx().pixels_per_point();
     let (a, b) = if th.gradients { (c1, c2) } else { (c1, c1) };
     let (a, b) = if pressed { (darken(a, 0.12), darken(b, 0.12)) } else { (a, b) };
-    let glow = Rect::from_min_max(pos2(rect.center().x - rect.width() * 0.1, rect.min.y), pos2(rect.max.x, rect.center().y + 12.0));
+    // El brillo cubre toda la tarjeta: en un rectángulo aparte se le veía el borde.
     let shapes = vec![
         grad_shape(f, rect, th.rs(1.2), a, b, 30.0),
-        grad_shape(f, glow, th.rs(1.2), with_alpha(Color32::WHITE, 0), with_alpha(Color32::WHITE, if th.gradients { 24 } else { 0 }), 45.0),
+        grad_shape(f, rect, th.rs(1.2), with_alpha(Color32::WHITE, 0), with_alpha(Color32::WHITE, if th.gradients { 20 } else { 0 }), -45.0),
     ];
     ui.painter().set(slot, egui::Shape::Vec(shapes));
     (r.inner, resp)
@@ -769,7 +769,9 @@ pub fn section_title(ui: &mut Ui, s: &str, th: &Theme) {
 /// Barra horizontal de proporción con degradado.
 pub fn ratio_bar(ui: &mut Ui, frac: f32, color: Color32, th: &Theme, h: f32) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    let frac = ui.ctx().animate_value_with_time(resp.id.with("frac"), frac.clamp(0.0, 1.0), 0.35);
+    // Pasos de 0.5 %: ver `ring`.
+    let frac = (frac.clamp(0.0, 1.0) * 200.0).round() / 200.0;
+    let frac = ui.ctx().animate_value_with_time(resp.id.with("frac"), frac, 0.35);
     let p = ui.painter();
     let r = CornerRadius::same((h / 2.0) as u8);
     p.rect_filled(rect, r, th.line());
@@ -787,7 +789,10 @@ pub fn ratio_bar(ui: &mut Ui, frac: f32, color: Color32, th: &Theme, h: f32) {
 /// Anillo de progreso (pantalla de inicio): porcentaje en el centro.
 pub fn ring(ui: &mut Ui, size: f32, frac: f32, c1: Color32, c2: Color32, track: Color32, label: &str) {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let frac = ui.ctx().animate_value_with_time(resp.id.with("ring"), frac.clamp(0.0, 1.0), 0.8);
+    // En pasos de 1 %: el espacio libre cambia unos KB a cada rato y cada cambio reiniciaba la
+    // animación, con lo que Inicio se repintaba sin parar.
+    let frac = (frac.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    let frac = ui.ctx().animate_value_with_time(resp.id.with("ring"), frac, 0.8);
     let p = ui.painter();
     let c = rect.center();
     let w = size * 0.11;
